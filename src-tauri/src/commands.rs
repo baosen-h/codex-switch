@@ -11,12 +11,13 @@ use crate::error::AppError;
 use crate::handoff;
 use crate::models::{
     ApiProvider, AppSettings, AppUpdateInfo, CapabilitiesState, CapabilitySyncResult,
-    ChatAttachment, ChatMessage, ChatRequest, ChatResponse, DashboardState, HandoffPreview,
-    ImageGenerationRequest, ImageGenerationResponse, LaunchRequest, MarketplaceInstallRequest,
-    MarketplaceResult, MarketplaceSearchResponse, MarketplaceSource, McpImportPreview, McpPreset,
-    McpServer, McpTestResult, ModelListRequest, Provider, RemoteModel, RuntimeAvailability,
-    SessionMessage, SessionRecord, SessionVisibilityRepairResult, Skill, SkillMarketPreview,
-    SkillMarketResult, UpdateDownloadProgress, WebSearchResponse, WebSearchSettings,
+    ChatAttachment, ChatMessage, ChatRequest, ChatResponse, CodexPluginMarketplaceRepairResult,
+    DashboardState, HandoffPreview, ImageGenerationRequest, ImageGenerationResponse, LaunchRequest,
+    MarketplaceInstallRequest, MarketplaceResult, MarketplaceSearchResponse, MarketplaceSource,
+    McpImportPreview, McpPreset, McpServer, McpTestResult, ModelListRequest, Provider, RemoteModel,
+    RuntimeAvailability, SessionMessage, SessionRecord, SessionVisibilityRepairResult, Skill,
+    SkillMarketPreview, SkillMarketResult, UpdateDownloadProgress, WebSearchResponse,
+    WebSearchSettings,
 };
 use crate::session_manager;
 use base64::Engine;
@@ -1734,6 +1735,14 @@ pub fn preview_skill(skill: Skill) -> Result<String, String> {
 pub fn sync_skill_capabilities(state: State<'_, AppState>) -> Result<CapabilitySyncResult, String> {
     let db = state.db.lock().map_err(|_| "Failed to lock database")?;
     crate::capabilities::sync_skills(&db).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn repair_codex_plugin_marketplace(
+    state: State<'_, AppState>,
+) -> Result<CodexPluginMarketplaceRepairResult, String> {
+    let db = state.db.lock().map_err(|_| "Failed to lock database")?;
+    crate::capabilities::repair_codex_plugin_marketplace(&db).map_err(|error| error.to_string())
 }
 
 #[tauri::command]

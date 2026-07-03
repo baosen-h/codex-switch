@@ -1,6 +1,6 @@
 {
   "name": "codex-switch",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": false,
   "license": "MIT",
   "type": "module",
@@ -13,7 +13,7 @@
     "preview": "vite preview --config config/vite.config.ts",
     "ui:shot": "playwright test --config config/playwright.config.ts tests/ui-visual.spec.ts",
     "pretauri": "npm run sync-version",
-    "tauri": "tauri"
+    "tauri": "node scripts/run-tauri.mjs"
   },
   "dependencies": {
     "@douyinfe/semi-icons": "^2.99.2",

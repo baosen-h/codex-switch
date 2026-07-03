@@ -157,6 +157,14 @@ export interface SessionVisibilityRepairResult {
   updatedSessionIndexEntries: number;
 }
 
+export interface CodexPluginMarketplaceRepairResult {
+  alreadyConfigured: boolean;
+  changed: boolean;
+  marketplace: string;
+  backupPath: string;
+  output: string;
+}
+
 export type HandoffMode = "fast" | "slow";
 
 export interface HandoffPreview {

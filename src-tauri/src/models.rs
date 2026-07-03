@@ -346,6 +346,16 @@ pub struct SessionVisibilityRepairResult {
     pub updated_session_index_entries: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexPluginMarketplaceRepairResult {
+    pub already_configured: bool,
+    pub changed: bool,
+    pub marketplace: String,
+    pub backup_path: String,
+    pub output: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffPreview {

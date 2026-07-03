@@ -6,8 +6,9 @@ use crate::app_config::APP_HOME_DIR;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{
-    CapabilitiesState, CapabilityCounts, CapabilitySyncResult, CapabilityTargets, ConfigValue,
-    McpPreset, McpServer, McpTestResult, McpTool, Skill, SyncTargetResult,
+    CapabilitiesState, CapabilityCounts, CapabilitySyncResult, CapabilityTargets,
+    CodexPluginMarketplaceRepairResult, ConfigValue, McpPreset, McpServer, McpTestResult, McpTool,
+    Skill, SyncTargetResult,
 };
 use keyring::Entry;
 use reqwest::blocking::Client;
@@ -31,6 +32,8 @@ use std::os::windows::process::CommandExt;
 
 const CREDENTIAL_SERVICE: &str = "codex-switch-mcp";
 const MCP_TIMEOUT: Duration = Duration::from_secs(45);
+const CODEX_PLUGIN_MARKETPLACE_SOURCE: &str = "openai/plugins";
+const CODEX_PLUGIN_MARKETPLACE_SPARSE_PATH: &str = ".agents/plugins";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const BUILTIN_SKILL_NAMES: &[&str] = &[
@@ -83,6 +86,15 @@ fn discover_local_capabilities(db: &Database) -> Result<(), AppError> {
         "system",
         "reference",
         &system_skill_overrides,
+    )?;
+    discover_skill_root(db, &switcher_skill_root(), AGENT_CODEX)?;
+    discover_skill_root_as(
+        db,
+        &app_data_dir()?.join("skills"),
+        AGENT_CODEX,
+        "app",
+        "copy",
+        &BTreeMap::new(),
     )?;
     discover_skill_root(db, &codex_skill_root(), AGENT_CODEX)?;
     discover_skill_root(db, &claude_dir.join("skills"), AGENT_CLAUDE)?;
@@ -561,6 +573,122 @@ pub fn sync_skills(db: &Database) -> Result<CapabilitySyncResult, AppError> {
     Ok(CapabilitySyncResult { results })
 }
 
+pub fn repair_codex_plugin_marketplace(
+    db: &Database,
+) -> Result<CodexPluginMarketplaceRepairResult, AppError> {
+    let settings = db.settings()?;
+    let codex_dir = resolve_codex_dir(&settings.codex_config_dir);
+    let config_path = codex_dir.join("config.toml");
+    let before = list_codex_plugin_marketplaces()?;
+    if let Some(marketplace) = official_plugin_marketplace_name(&before) {
+        return Ok(CodexPluginMarketplaceRepairResult {
+            already_configured: true,
+            changed: false,
+            marketplace,
+            backup_path: String::new(),
+            output: before,
+        });
+    }
+
+    let backup_path = backup_codex_config(&config_path)?;
+    let add_output = add_official_codex_plugin_marketplace()?;
+    let after = list_codex_plugin_marketplaces()?;
+    let Some(marketplace) = official_plugin_marketplace_name(&after) else {
+        return Err(AppError::message(format!(
+            "Codex CLI did not register the official plugin marketplace. Output: {add_output}"
+        )));
+    };
+    Ok(CodexPluginMarketplaceRepairResult {
+        already_configured: false,
+        changed: true,
+        marketplace,
+        backup_path: backup_path.to_string_lossy().to_string(),
+        output: after,
+    })
+}
+
+fn list_codex_plugin_marketplaces() -> Result<String, AppError> {
+    let output = codex_plugin_marketplace_command(["marketplace", "list"])?;
+    if output.status.success() {
+        return Ok(command_text(&output));
+    }
+    Err(AppError::message(format!(
+        "Failed to list Codex plugin marketplaces: {}",
+        command_text(&output)
+    )))
+}
+
+fn add_official_codex_plugin_marketplace() -> Result<String, AppError> {
+    let output = codex_plugin_marketplace_command([
+        "marketplace",
+        "add",
+        CODEX_PLUGIN_MARKETPLACE_SOURCE,
+        "--sparse",
+        CODEX_PLUGIN_MARKETPLACE_SPARSE_PATH,
+    ])?;
+    if output.status.success() {
+        return Ok(command_text(&output));
+    }
+    Err(AppError::message(format!(
+        "Failed to add the official Codex plugin marketplace: {}",
+        command_text(&output)
+    )))
+}
+
+fn codex_plugin_marketplace_command<const N: usize>(
+    args: [&str; N],
+) -> Result<std::process::Output, AppError> {
+    let executable = resolve_command("codex");
+    let mut command = Command::new(executable);
+    command.arg("plugin").args(args);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+        .output()
+        .map_err(|error| AppError::message(format!("Failed to run Codex CLI: {error}")))
+}
+
+fn official_plugin_marketplace_name(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let name = line.split_whitespace().next()?;
+        if matches!(
+            name,
+            "openai-curated" | "openai-api-curated" | "openai-plugins"
+        ) {
+            return Some(name.to_string());
+        }
+        None
+    })
+}
+
+fn backup_codex_config(config_path: &Path) -> Result<PathBuf, AppError> {
+    let backup_path = config_path.with_file_name(format!(
+        "config.toml.codex-switch-plugin-marketplace-backup-{}",
+        chrono::Utc::now().format("%Y%m%d%H%M%S")
+    ));
+    if config_path.is_file() {
+        fs::copy(config_path, &backup_path)?;
+        return Ok(backup_path);
+    }
+    if let Some(parent) = backup_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&backup_path, b"")?;
+    Ok(backup_path)
+}
+
+fn command_text(output: &std::process::Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.ends_with('\n') && !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    text.trim().to_string()
+}
+
 fn reconcile_copied_skill_metadata(db: &Database) -> Result<(), AppError> {
     for mut skill in db.skills()? {
         if skill.source_kind != "app" || skill.sync_mode != "copy" {
@@ -605,11 +733,14 @@ fn codex_skill_root() -> PathBuf {
 }
 
 fn system_skill_root() -> PathBuf {
+    switcher_skill_root().join(".system")
+}
+
+fn switcher_skill_root() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".codex-switcher")
         .join("skills")
-        .join(".system")
 }
 
 fn validate_server(db: &Database, server: &McpServer) -> Result<(), AppError> {
@@ -1917,6 +2048,22 @@ mod tests {
                 .and_then(|value| value.to_str()),
             Some(".agents")
         );
+    }
+
+    #[test]
+    fn switcher_skill_root_points_to_user_skills() {
+        let root = switcher_skill_root();
+        assert_eq!(
+            root.file_name().and_then(|value| value.to_str()),
+            Some("skills")
+        );
+        assert_eq!(
+            root.parent()
+                .and_then(Path::file_name)
+                .and_then(|value| value.to_str()),
+            Some(".codex-switcher")
+        );
+        assert_eq!(system_skill_root(), root.join(".system"));
     }
 
     #[test]

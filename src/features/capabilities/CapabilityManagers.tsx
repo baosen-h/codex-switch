@@ -790,6 +790,7 @@ function SkillManager({
   const [preview, setPreview] = useState("");
   const [message, setMessage] = useState("");
   const [marketMessage, setMarketMessage] = useState("");
+  const [discoverMessage, setDiscoverMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const isSystemSkill = draft.sourceKind === "system";
   const previewReady = Boolean(draft.name.trim() && draft.instructions.trim());
@@ -837,6 +838,19 @@ function SkillManager({
     if (event.key === "Enter" && searchScope === "market") searchMarket();
   };
 
+  const discoverLocalSkills = () => void act(async () => {
+    await onReload();
+    setDiscoverMessage(t("localSkillsScanned"));
+  });
+
+  const repairCodexPlugins = () => void act(async () => {
+    const result = await appApi.repairCodexPluginMarketplace();
+    const messageKey = result.alreadyConfigured
+      ? "codexPluginsAlreadyConfigured"
+      : "codexPluginsRepaired";
+    setDiscoverMessage(formatText(t(messageKey), { marketplace: result.marketplace || "openai-curated" }));
+  });
+
   return (
     <div className="capability-manager">
       <div className="capability-manager-body">
@@ -878,6 +892,13 @@ function SkillManager({
           ))}
           <div className="capability-discovery-list">
             <strong>{t("discover")}</strong>
+            <button disabled={busy} onClick={discoverLocalSkills} type="button">
+              <span><FolderSearch size={14} /> {t("scanLocalSkills")}</span>
+            </button>
+            <button disabled={busy} onClick={repairCodexPlugins} type="button">
+              <span><PackageOpen size={14} /> {t("repairCodexPlugins")}</span>
+            </button>
+            {discoverMessage ? <p>{discoverMessage}</p> : null}
             <button onClick={() => { setEditorMode("skill"); setReviewResult(null); setDraft(emptySkill()); }} type="button"><span><Plus size={14} /> {t("newSkill")}</span></button>
             <button disabled={busy} onClick={() => void act(async () => { const path = await appApi.pickDirectory(); if (!path) return; const [skill, sync] = await appApi.importSkill(path); setEditorMode("skill"); setReviewResult(null); setDraft(skill); setMessage(syncText(sync, t("savedAndSynced"))); await onReload(); })} type="button">
               <span><FileInput size={14} /> {t("importFolder")}</span>

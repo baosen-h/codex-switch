@@ -7,6 +7,7 @@ import type {
   CapabilitySyncResult,
   ChatRequest,
   ChatResponse,
+  CodexPluginMarketplaceRepairResult,
   CompleteOpenAiOauthResult,
   DashboardState,
   HandoffMode,
@@ -172,6 +173,9 @@ export const appApi = {
   },
   syncSkillCapabilities(): Promise<CapabilitySyncResult> {
     return invoke("sync_skill_capabilities");
+  },
+  repairCodexPluginMarketplace(): Promise<CodexPluginMarketplaceRepairResult> {
+    return invoke("repair_codex_plugin_marketplace");
   },
   getMarketplaceSources(capabilityType: MarketplaceCapability): Promise<MarketplaceSource[]> {
     return invoke("get_marketplace_sources", { capabilityType });
