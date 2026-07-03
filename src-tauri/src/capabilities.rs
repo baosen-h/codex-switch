@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,8 +33,9 @@ use std::os::windows::process::CommandExt;
 
 const CREDENTIAL_SERVICE: &str = "codex-switch-mcp";
 const MCP_TIMEOUT: Duration = Duration::from_secs(45);
-const CODEX_PLUGIN_MARKETPLACE_SOURCE: &str = "openai/plugins";
-const CODEX_PLUGIN_MARKETPLACE_SPARSE_PATH: &str = ".agents/plugins";
+const CODEX_PLUGIN_REPOSITORY_URL: &str = "https://github.com/openai/plugins.git";
+const CODEX_FULL_PLUGIN_MARKETPLACE_NAME: &str = "openai-plugins-local";
+const CODEX_FULL_PLUGIN_MARKETPLACE_DISPLAY_NAME: &str = "OpenAI Plugins Local";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const BUILTIN_SKILL_NAMES: &[&str] = &[
@@ -580,28 +582,29 @@ pub fn repair_codex_plugin_marketplace(
     let codex_dir = resolve_codex_dir(&settings.codex_config_dir);
     let config_path = codex_dir.join("config.toml");
     let before = list_codex_plugin_marketplaces()?;
-    if let Some(marketplace) = official_plugin_marketplace_name(&before) {
+    if has_codex_plugin_marketplace(&before, CODEX_FULL_PLUGIN_MARKETPLACE_NAME) {
         return Ok(CodexPluginMarketplaceRepairResult {
             already_configured: true,
             changed: false,
-            marketplace,
+            marketplace: CODEX_FULL_PLUGIN_MARKETPLACE_NAME.to_string(),
             backup_path: String::new(),
             output: before,
         });
     }
 
+    let local_marketplace_dir = prepare_full_codex_plugin_marketplace(&codex_dir)?;
     let backup_path = backup_codex_config(&config_path)?;
-    let add_output = add_official_codex_plugin_marketplace()?;
+    let add_output = add_local_codex_plugin_marketplace(&local_marketplace_dir)?;
     let after = list_codex_plugin_marketplaces()?;
-    let Some(marketplace) = official_plugin_marketplace_name(&after) else {
+    if !has_codex_plugin_marketplace(&after, CODEX_FULL_PLUGIN_MARKETPLACE_NAME) {
         return Err(AppError::message(format!(
-            "Codex CLI did not register the official plugin marketplace. Output: {add_output}"
+            "Codex CLI did not register the full plugin marketplace. Output: {add_output}"
         )));
-    };
+    }
     Ok(CodexPluginMarketplaceRepairResult {
         already_configured: false,
         changed: true,
-        marketplace,
+        marketplace: CODEX_FULL_PLUGIN_MARKETPLACE_NAME.to_string(),
         backup_path: backup_path.to_string_lossy().to_string(),
         output: after,
     })
@@ -618,29 +621,32 @@ fn list_codex_plugin_marketplaces() -> Result<String, AppError> {
     )))
 }
 
-fn add_official_codex_plugin_marketplace() -> Result<String, AppError> {
+fn add_local_codex_plugin_marketplace(path: &Path) -> Result<String, AppError> {
     let output = codex_plugin_marketplace_command([
-        "marketplace",
-        "add",
-        CODEX_PLUGIN_MARKETPLACE_SOURCE,
-        "--sparse",
-        CODEX_PLUGIN_MARKETPLACE_SPARSE_PATH,
+        OsStr::new("marketplace"),
+        OsStr::new("add"),
+        path.as_os_str(),
     ])?;
     if output.status.success() {
         return Ok(command_text(&output));
     }
     Err(AppError::message(format!(
-        "Failed to add the official Codex plugin marketplace: {}",
+        "Failed to add the full Codex plugin marketplace: {}",
         command_text(&output)
     )))
 }
 
-fn codex_plugin_marketplace_command<const N: usize>(
-    args: [&str; N],
-) -> Result<std::process::Output, AppError> {
+fn codex_plugin_marketplace_command<I, S>(args: I) -> Result<std::process::Output, AppError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let executable = resolve_command("codex");
     let mut command = Command::new(executable);
-    command.arg("plugin").args(args);
+    command.arg("plugin");
+    for arg in args {
+        command.arg(arg);
+    }
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     command
@@ -648,17 +654,104 @@ fn codex_plugin_marketplace_command<const N: usize>(
         .map_err(|error| AppError::message(format!("Failed to run Codex CLI: {error}")))
 }
 
-fn official_plugin_marketplace_name(output: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let name = line.split_whitespace().next()?;
-        if matches!(
-            name,
-            "openai-curated" | "openai-api-curated" | "openai-plugins"
-        ) {
-            return Some(name.to_string());
+fn has_codex_plugin_marketplace(output: &str, expected_name: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(expected_name))
+}
+
+fn prepare_full_codex_plugin_marketplace(codex_dir: &Path) -> Result<PathBuf, AppError> {
+    let target = codex_dir
+        .join("plugins")
+        .join(CODEX_FULL_PLUGIN_MARKETPLACE_NAME);
+    if target.is_dir() {
+        ensure_full_marketplace_manifest(&target)?;
+        return Ok(target);
+    }
+
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let cached_plugins = codex_dir.join(".tmp").join("plugins");
+    if is_full_openai_plugins_checkout(&cached_plugins) {
+        copy_directory(&cached_plugins, &target)?;
+        ensure_full_marketplace_manifest(&target)?;
+        return Ok(target);
+    }
+
+    clone_openai_plugins_repository(&target)?;
+    ensure_full_marketplace_manifest(&target)?;
+    Ok(target)
+}
+
+fn is_full_openai_plugins_checkout(path: &Path) -> bool {
+    path.join(".agents")
+        .join("plugins")
+        .join("marketplace.json")
+        .is_file()
+        && path.join("plugins").is_dir()
+}
+
+fn ensure_full_marketplace_manifest(root: &Path) -> Result<(), AppError> {
+    let manifest_path = root
+        .join(".agents")
+        .join("plugins")
+        .join("marketplace.json");
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(&manifest_path)?).map_err(|error| {
+            AppError::message(format!("Invalid plugin marketplace manifest: {error}"))
+        })?;
+
+    manifest["name"] = Value::String(CODEX_FULL_PLUGIN_MARKETPLACE_NAME.to_string());
+    if !manifest
+        .get("interface")
+        .is_some_and(|interface| interface.is_object())
+    {
+        manifest["interface"] = json!({});
+    }
+    manifest["interface"]["displayName"] =
+        Value::String(CODEX_FULL_PLUGIN_MARKETPLACE_DISPLAY_NAME.to_string());
+
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+    Ok(())
+}
+
+fn clone_openai_plugins_repository(target: &Path) -> Result<(), AppError> {
+    let executable = resolve_command("git");
+    let output = {
+        let mut command = Command::new(executable);
+        command
+            .args(["clone", "--depth", "1", CODEX_PLUGIN_REPOSITORY_URL])
+            .arg(target);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        command.output()
+    }
+    .map_err(|error| AppError::message(format!("Failed to run git: {error}")))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(AppError::message(format!(
+        "Failed to clone OpenAI plugins repository: {}",
+        command_text(&output)
+    )))
+}
+
+fn copy_directory(source: &Path, target: &Path) -> Result<(), AppError> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_directory(&source_path, &target_path)?;
+            continue;
         }
-        None
-    })
+        fs::copy(source_path, target_path)?;
+    }
+    Ok(())
 }
 
 fn backup_codex_config(config_path: &Path) -> Result<PathBuf, AppError> {

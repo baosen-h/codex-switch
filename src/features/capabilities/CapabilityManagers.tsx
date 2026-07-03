@@ -848,7 +848,7 @@ function SkillManager({
     const messageKey = result.alreadyConfigured
       ? "codexPluginsAlreadyConfigured"
       : "codexPluginsRepaired";
-    setDiscoverMessage(formatText(t(messageKey), { marketplace: result.marketplace || "openai-curated" }));
+    setDiscoverMessage(formatText(t(messageKey), { marketplace: result.marketplace || "openai-plugins-local" }));
   });
 
   return (
