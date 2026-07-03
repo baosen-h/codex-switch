@@ -162,6 +162,8 @@ export interface CodexPluginMarketplaceRepairResult {
   changed: boolean;
   marketplace: string;
   backupPath: string;
+  sourcePath?: string;
+  targetPath?: string;
   output: string;
 }
 

@@ -36,6 +36,8 @@ const MCP_TIMEOUT: Duration = Duration::from_secs(45);
 const CODEX_PLUGIN_REPOSITORY_URL: &str = "https://github.com/openai/plugins.git";
 const CODEX_FULL_PLUGIN_MARKETPLACE_NAME: &str = "openai-plugins-local";
 const CODEX_FULL_PLUGIN_MARKETPLACE_DISPLAY_NAME: &str = "OpenAI Plugins Local";
+const CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME: &str = "openai-bundled";
+const CODEX_WINDOWS_APP_PACKAGE_NAME: &str = "OpenAI.Codex";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const BUILTIN_SKILL_NAMES: &[&str] = &[
@@ -578,21 +580,35 @@ pub fn sync_skills(db: &Database) -> Result<CapabilitySyncResult, AppError> {
 pub fn repair_codex_plugin_marketplace(
     db: &Database,
 ) -> Result<CodexPluginMarketplaceRepairResult, AppError> {
+    let bundled_result = repair_codex_bundled_plugin_marketplace(db)
+        .unwrap_or_else(codex_bundled_plugin_marketplace_skipped_result);
+    let full_result = repair_full_codex_plugin_marketplace(db)?;
+    Ok(merge_codex_plugin_repair_results(vec![
+        bundled_result,
+        full_result,
+    ]))
+}
+
+fn repair_full_codex_plugin_marketplace(
+    db: &Database,
+) -> Result<CodexPluginMarketplaceRepairResult, AppError> {
     let settings = db.settings()?;
     let codex_dir = resolve_codex_dir(&settings.codex_config_dir);
     let config_path = codex_dir.join("config.toml");
     let before = list_codex_plugin_marketplaces()?;
+    let local_marketplace_dir = prepare_full_codex_plugin_marketplace(&codex_dir)?;
     if has_codex_plugin_marketplace(&before, CODEX_FULL_PLUGIN_MARKETPLACE_NAME) {
         return Ok(CodexPluginMarketplaceRepairResult {
             already_configured: true,
-            changed: false,
+            changed: true,
             marketplace: CODEX_FULL_PLUGIN_MARKETPLACE_NAME.to_string(),
             backup_path: String::new(),
+            source_path: CODEX_PLUGIN_REPOSITORY_URL.to_string(),
+            target_path: local_marketplace_dir.to_string_lossy().to_string(),
             output: before,
         });
     }
 
-    let local_marketplace_dir = prepare_full_codex_plugin_marketplace(&codex_dir)?;
     let backup_path = backup_codex_config(&config_path)?;
     let add_output = add_local_codex_plugin_marketplace(&local_marketplace_dir)?;
     let after = list_codex_plugin_marketplaces()?;
@@ -606,8 +622,127 @@ pub fn repair_codex_plugin_marketplace(
         changed: true,
         marketplace: CODEX_FULL_PLUGIN_MARKETPLACE_NAME.to_string(),
         backup_path: backup_path.to_string_lossy().to_string(),
+        source_path: CODEX_PLUGIN_REPOSITORY_URL.to_string(),
+        target_path: local_marketplace_dir.to_string_lossy().to_string(),
         output: after,
     })
+}
+
+fn repair_codex_bundled_plugin_marketplace(
+    db: &Database,
+) -> Result<CodexPluginMarketplaceRepairResult, AppError> {
+    let settings = db.settings()?;
+    let codex_dir = resolve_codex_dir(&settings.codex_config_dir);
+    let config_path = codex_dir.join("config.toml");
+    let source = find_installed_codex_bundled_plugin_marketplace()?;
+    let target = codex_dir
+        .join("plugins")
+        .join(CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME);
+    let before = list_codex_plugin_marketplaces()?;
+
+    sync_bundled_plugin_marketplace(&source, &target)?;
+    if has_codex_plugin_marketplace(&before, CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME) {
+        return Ok(codex_bundled_plugin_marketplace_refreshed_result(
+            &source, &target, before,
+        ));
+    }
+
+    let backup_path = backup_codex_config(&config_path)?;
+    let after = register_codex_bundled_plugin_marketplace(&target)?;
+    Ok(CodexPluginMarketplaceRepairResult {
+        already_configured: false,
+        changed: true,
+        marketplace: CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME.to_string(),
+        backup_path: backup_path.to_string_lossy().to_string(),
+        source_path: source.to_string_lossy().to_string(),
+        target_path: target.to_string_lossy().to_string(),
+        output: after,
+    })
+}
+
+fn register_codex_bundled_plugin_marketplace(target: &Path) -> Result<String, AppError> {
+    let add_output = add_local_codex_plugin_marketplace(target)?;
+    let after = list_codex_plugin_marketplaces()?;
+    if has_codex_plugin_marketplace(&after, CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME) {
+        return Ok(after);
+    }
+    Err(AppError::message(format!(
+        "Codex CLI did not register the bundled plugin marketplace. Output: {add_output}"
+    )))
+}
+
+fn codex_bundled_plugin_marketplace_refreshed_result(
+    source: &Path,
+    target: &Path,
+    output: String,
+) -> CodexPluginMarketplaceRepairResult {
+    CodexPluginMarketplaceRepairResult {
+        already_configured: true,
+        changed: true,
+        marketplace: CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME.to_string(),
+        backup_path: String::new(),
+        source_path: source.to_string_lossy().to_string(),
+        target_path: target.to_string_lossy().to_string(),
+        output,
+    }
+}
+
+fn merge_codex_plugin_repair_results(
+    results: Vec<CodexPluginMarketplaceRepairResult>,
+) -> CodexPluginMarketplaceRepairResult {
+    let already_configured = results.iter().all(|result| result.already_configured);
+    let changed = results.iter().any(|result| result.changed);
+    let marketplace = results
+        .iter()
+        .map(|result| result.marketplace.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let backup_path = results
+        .iter()
+        .map(|result| result.backup_path.as_str())
+        .filter(|path| !path.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source_path = results
+        .iter()
+        .map(|result| result.source_path.as_str())
+        .filter(|path| !path.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let target_path = results
+        .iter()
+        .map(|result| result.target_path.as_str())
+        .filter(|path| !path.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let output = results
+        .into_iter()
+        .map(|result| result.output)
+        .collect::<Vec<_>>()
+        .join("\n");
+    CodexPluginMarketplaceRepairResult {
+        already_configured,
+        changed,
+        marketplace,
+        backup_path,
+        source_path,
+        target_path,
+        output,
+    }
+}
+
+fn codex_bundled_plugin_marketplace_skipped_result(
+    error: AppError,
+) -> CodexPluginMarketplaceRepairResult {
+    CodexPluginMarketplaceRepairResult {
+        already_configured: false,
+        changed: false,
+        marketplace: CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME.to_string(),
+        backup_path: String::new(),
+        source_path: String::new(),
+        target_path: String::new(),
+        output: format!("Skipped bundled plugin repair: {error}"),
+    }
 }
 
 fn list_codex_plugin_marketplaces() -> Result<String, AppError> {
@@ -664,13 +799,14 @@ fn prepare_full_codex_plugin_marketplace(codex_dir: &Path) -> Result<PathBuf, Ap
     let target = codex_dir
         .join("plugins")
         .join(CODEX_FULL_PLUGIN_MARKETPLACE_NAME);
-    if target.is_dir() {
+    if refresh_full_codex_plugin_marketplace(codex_dir, &target).is_ok() {
         ensure_full_marketplace_manifest(&target)?;
         return Ok(target);
     }
 
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+    if target.is_dir() {
+        ensure_full_marketplace_manifest(&target)?;
+        return Ok(target);
     }
 
     let cached_plugins = codex_dir.join(".tmp").join("plugins");
@@ -683,6 +819,108 @@ fn prepare_full_codex_plugin_marketplace(codex_dir: &Path) -> Result<PathBuf, Ap
     clone_openai_plugins_repository(&target)?;
     ensure_full_marketplace_manifest(&target)?;
     Ok(target)
+}
+
+fn refresh_full_codex_plugin_marketplace(codex_dir: &Path, target: &Path) -> Result<(), AppError> {
+    let plugins_dir = codex_dir.join("plugins");
+    fs::create_dir_all(&plugins_dir)?;
+    let temp = codex_dir
+        .join("plugins")
+        .join(format!(".openai-plugins-refresh-{}", Uuid::new_v4()));
+    if let Err(error) = clone_openai_plugins_repository(&temp) {
+        remove_directory_if_exists(&temp)?;
+        return Err(error);
+    }
+    ensure_full_marketplace_manifest(&temp)?;
+    replace_directory(&temp, target)
+}
+
+fn sync_bundled_plugin_marketplace(source: &Path, target: &Path) -> Result<(), AppError> {
+    ensure_bundled_marketplace(source)?;
+    if target.is_dir() {
+        fs::remove_dir_all(target)?;
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    copy_directory(source, target)?;
+    ensure_bundled_marketplace(target)?;
+    Ok(())
+}
+
+fn ensure_bundled_marketplace(root: &Path) -> Result<(), AppError> {
+    let manifest_path = root
+        .join(".agents")
+        .join("plugins")
+        .join("marketplace.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)
+        .map_err(|error| AppError::message(format!("Invalid bundled marketplace: {error}")))?;
+    if manifest.get("name").and_then(Value::as_str) != Some(CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME) {
+        return Err(AppError::message(format!(
+            "Bundled marketplace has unexpected name at {}",
+            manifest_path.to_string_lossy()
+        )));
+    }
+    if !root.join("plugins").is_dir() {
+        return Err(AppError::message(format!(
+            "Bundled marketplace is missing plugins directory at {}",
+            root.to_string_lossy()
+        )));
+    }
+    Ok(())
+}
+
+fn find_installed_codex_bundled_plugin_marketplace() -> Result<PathBuf, AppError> {
+    let install_location = find_installed_codex_app_location()?;
+    let bundled = install_location
+        .join("app")
+        .join("resources")
+        .join("plugins")
+        .join(CODEX_BUNDLED_PLUGIN_MARKETPLACE_NAME);
+    ensure_bundled_marketplace(&bundled)?;
+    Ok(bundled)
+}
+
+fn find_installed_codex_app_location() -> Result<PathBuf, AppError> {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "(Get-AppxPackage -Name {}).InstallLocation",
+            powershell_single_quoted(CODEX_WINDOWS_APP_PACKAGE_NAME)
+        );
+        let output = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NoLogo", "-Command", &script])
+            .output()
+            .map_err(|error| {
+                AppError::message(format!("Failed to query Codex package: {error}"))
+            })?;
+        if !output.status.success() {
+            return Err(AppError::message(format!(
+                "Failed to query Codex package: {}",
+                command_text(&output)
+            )));
+        }
+        let location = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if location.is_empty() {
+            return Err(AppError::message(
+                "OpenAI Codex Desktop package was not found",
+            ));
+        }
+        return Ok(PathBuf::from(location));
+    }
+
+    #[cfg(not(windows))]
+    {
+        Err(AppError::message(
+            "Bundled Codex plugin repair is only supported on Windows",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn powershell_single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn is_full_openai_plugins_checkout(path: &Path) -> bool {
@@ -750,6 +988,44 @@ fn copy_directory(source: &Path, target: &Path) -> Result<(), AppError> {
             continue;
         }
         fs::copy(source_path, target_path)?;
+    }
+    Ok(())
+}
+
+fn replace_directory(source: &Path, target: &Path) -> Result<(), AppError> {
+    let backup = target.with_file_name(format!(
+        ".{}-previous-{}",
+        CODEX_FULL_PLUGIN_MARKETPLACE_NAME,
+        Uuid::new_v4()
+    ));
+    if target.is_dir() {
+        fs::rename(target, &backup)?;
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Err(error) = fs::rename(source, target) {
+        restore_replaced_directory(&backup, target)?;
+        return Err(error.into());
+    }
+    remove_directory_if_exists(&backup)?;
+    Ok(())
+}
+
+fn restore_replaced_directory(backup: &Path, target: &Path) -> Result<(), AppError> {
+    if !backup.is_dir() {
+        return Ok(());
+    }
+    if target.is_dir() {
+        fs::remove_dir_all(target)?;
+    }
+    fs::rename(backup, target)?;
+    Ok(())
+}
+
+fn remove_directory_if_exists(path: &Path) -> Result<(), AppError> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)?;
     }
     Ok(())
 }

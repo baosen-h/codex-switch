@@ -69,6 +69,16 @@ pub fn response_tool_item(
     raw_args: &str,
 ) -> Value {
     let name = canonical_response_tool_name(request_metadata, name);
+    if is_tool_search_response_tool(request_metadata, &name) {
+        return json!({
+            "id": call_id.clone(),
+            "type": "tool_search_call",
+            "status": "completed",
+            "execution": "client",
+            "arguments": tool_search_arguments(raw_args),
+            "call_id": call_id,
+        });
+    }
     if is_custom_response_tool(request_metadata, &name) {
         return json!({
             "id": call_id.clone(),
@@ -92,6 +102,16 @@ pub fn response_tool_item(
 
 pub fn response_tool_started_item(request_metadata: &Value, call_id: Value, name: &str) -> Value {
     let name = canonical_response_tool_name(request_metadata, name);
+    if is_tool_search_response_tool(request_metadata, &name) {
+        return json!({
+            "id": call_id.clone(),
+            "type": "tool_search_call",
+            "status": "in_progress",
+            "execution": "client",
+            "arguments": {},
+            "call_id": call_id,
+        });
+    }
     if is_custom_response_tool(request_metadata, &name) {
         return json!({
             "id": call_id.clone(),
@@ -115,6 +135,13 @@ pub fn response_tool_started_item(request_metadata: &Value, call_id: Value, name
 
 pub fn is_custom_response_tool(request_metadata: &Value, name: &str) -> bool {
     original_tool_type(request_metadata, name) == Some("custom")
+}
+
+pub fn is_function_argument_stream_item(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("function_call") | Some("local_shell_call")
+    )
 }
 
 pub fn normalize_response_tool_arguments(name: &str, raw: &str) -> String {
@@ -164,8 +191,19 @@ pub fn response_tool_name(item: &Value) -> Option<&str> {
         Some("function_call") | Some("local_shell_call") | Some("custom_tool_call") => {
             item.get("name").and_then(Value::as_str)
         }
+        Some("tool_search_call") => Some("tool_search"),
         _ => None,
     }
+}
+
+fn is_tool_search_response_tool(request_metadata: &Value, name: &str) -> bool {
+    name == "tool_search" && request_has_tool_search(request_metadata)
+}
+
+fn request_has_tool_search(request_metadata: &Value) -> bool {
+    request_metadata
+        .get("tools")
+        .is_some_and(|tools| tool_tree_has_type(tools, "tool_search"))
 }
 
 fn original_tool_type<'a>(request_metadata: &'a Value, name: &str) -> Option<&'a str> {
@@ -227,6 +265,16 @@ fn custom_tool_input(raw: &str) -> String {
                 .or_else(|| single_string_field(&value))
         })
         .unwrap_or_else(|| raw.to_string())
+}
+
+fn tool_search_arguments(raw: &str) -> Value {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return json!({});
+    };
+    if value.is_object() {
+        return value;
+    }
+    json!({})
 }
 
 fn transform_tool(tool: Value, context: RelayToolContext<'_>, out: &mut Vec<Value>) {
@@ -540,6 +588,7 @@ fn function_tool_as_chat(tool: Value) -> Option<Value> {
     }
     if let Some(parameters) = obj
         .get("parameters")
+        .or_else(|| obj.get("input_schema"))
         .cloned()
         .filter(|value| !value.is_null())
     {
@@ -626,10 +675,20 @@ fn is_server_side_only_tool(t: &str) -> bool {
 }
 
 fn tool_type(tool: &Value) -> String {
-    tool.get("type")
+    if let Some(ttype) = tool.get("type").and_then(Value::as_str) {
+        return ttype.to_string();
+    }
+    if tool_name(tool).is_some() {
+        return "function".to_string();
+    }
+    String::new()
+}
+
+fn tool_name(tool: &Value) -> Option<&str> {
+    tool.get("name")
         .and_then(Value::as_str)
-        .map(String::from)
-        .unwrap_or_default()
+        .or_else(|| tool.pointer("/function/name").and_then(Value::as_str))
+        .filter(|name| !name.trim().is_empty())
 }
 
 fn tool_tree_has_type(value: &Value, target: &str) -> bool {

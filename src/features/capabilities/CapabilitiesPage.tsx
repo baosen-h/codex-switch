@@ -6,6 +6,7 @@ import {
   Eye,
   Link,
   MessageSquare,
+  PackageOpen,
   Search,
   Wrench,
 } from "lucide-react";
@@ -25,8 +26,24 @@ import type { CapabilitiesPageProps } from "./types";
 import { CapabilityManager } from "./CapabilityManagers";
 import { WebSearchProviderIcon } from "./WebSearchProviderIcon";
 
-type CapabilityKey = "vision" | "search" | "mcp" | "skills";
+type CapabilityKey = "vision" | "search" | "mcp" | "skills" | "pluginRepair";
 const countAgents: AgentKind[] = ["codex", "claude", "gemini"];
+const pluginRepairStages = [
+  "pluginRepairCheckBundled",
+  "pluginRepairCheckGithub",
+  "pluginRepairDownload",
+  "pluginRepairRegister",
+] as const;
+
+const formatText = (template: string, values: Record<string, string | number>) =>
+  Object.entries(values).reduce(
+    (text, [key, value]) => text.replace(new RegExp(`\\{${key}\\}`, "g"), String(value)),
+    template,
+  );
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
 
 function AgentCountChips({ counts }: { counts: CapabilityCounts }) {
   return (
@@ -38,6 +55,85 @@ function AgentCountChips({ counts }: { counts: CapabilityCounts }) {
         </span>
       ))}
     </span>
+  );
+}
+
+function PluginRepairPanel({ onReload }: { onReload: () => Promise<void> }) {
+  const { t } = useI18n();
+  const [busy, setBusy] = useState(false);
+  const [activeStage, setActiveStage] = useState(0);
+  const [message, setMessage] = useState("");
+
+  const repairCodexPlugins = async () => {
+    setBusy(true);
+    setMessage("");
+    setActiveStage(0);
+    let stage = 0;
+    const timer = window.setInterval(() => {
+      stage = Math.min(stage + 1, pluginRepairStages.length - 1);
+      setActiveStage(stage);
+    }, 1400);
+
+    try {
+      const result = await appApi.repairCodexPluginMarketplace();
+      const messageKey = result.alreadyConfigured
+        ? "codexPluginsAlreadyConfigured"
+        : "codexPluginsRepaired";
+      setActiveStage(pluginRepairStages.length - 1);
+      setMessage(formatText(t(messageKey), { marketplace: result.marketplace || "openai-plugins-local" }));
+      await onReload();
+    } catch (error) {
+      setMessage(errorText(error));
+    } finally {
+      window.clearInterval(timer);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <header className="capability-header">
+        <span className="capability-header-icon"><PackageOpen size={22} /></span>
+        <div>
+          <h1>{t("capabilityPluginRepair")}</h1>
+          <p>{t("capabilityPluginRepairHint")}</p>
+        </div>
+      </header>
+
+      <section className="capability-setting-group plugin-repair-panel">
+        <div className="capability-setting-row">
+          <div className="capability-setting-title">
+            <span className="setting-row-icon"><PackageOpen size={17} /></span>
+            <div>
+              <strong>{t("repairCodexPlugins")}</strong>
+              <small>{t("pluginRepairDescription")}</small>
+            </div>
+          </div>
+          <button className="primary-button" disabled={busy} onClick={() => void repairCodexPlugins()} type="button">
+            {busy ? t("pluginRepairRunning") : t("repairCodexPlugins")}
+          </button>
+        </div>
+
+        {busy ? (
+          <div className="plugin-repair-progress">
+            <div className="capability-progress" role="status">
+              <span className="capability-progress-label">{t(pluginRepairStages[activeStage])}</span>
+              <span className="capability-progress-bar" />
+            </div>
+            <ol>
+              {pluginRepairStages.map((stage, index) => (
+                <li className={index <= activeStage ? "active" : ""} key={stage}>
+                  <CheckCircle2 size={13} />
+                  <span>{t(stage)}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        ) : null}
+
+        {message ? <p className={`capability-message ${message.includes("Repaired") || message.includes("已") ? "ok" : ""}`}>{message}</p> : null}
+      </section>
+    </>
   );
 }
 
@@ -140,6 +236,13 @@ export function CapabilitiesPage({ apiProviders, settings, onSave }: Capabilitie
       configured: Boolean(capabilityState?.skills.length),
       Icon: Wrench,
     },
+    {
+      key: "pluginRepair" as const,
+      label: t("capabilityPluginRepair"),
+      hint: t("capabilityPluginRepairHint"),
+      configured: false,
+      Icon: PackageOpen,
+    },
   ];
 
   return (
@@ -174,6 +277,8 @@ export function CapabilitiesPage({ apiProviders, settings, onSave }: Capabilitie
             <CapabilityManager kind="mcp" state={capabilityState} onReload={reloadCapabilities} />
           ) : activeCapability === "skills" && capabilityState ? (
             <CapabilityManager kind="skills" state={capabilityState} onReload={reloadCapabilities} />
+          ) : activeCapability === "pluginRepair" ? (
+            <PluginRepairPanel onReload={reloadCapabilities} />
           ) : activeCapability === "vision" ? (
             <>
               <header className="capability-header">

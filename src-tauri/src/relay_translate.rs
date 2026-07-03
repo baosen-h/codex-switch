@@ -9,7 +9,7 @@
 //! GLM emits `delta.reasoning_content` chunks for thinking. We surface those as
 //! `response.reasoning_summary_text.delta` so Codex CLI shows reasoning in real time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -133,6 +133,8 @@ pub fn translate_request(
     // 到"每轮发完整 input"，所以即便 codex 带了这个字段也只需丢弃，不需要再 chain。
     // 见 emit_completed 内的详细说明。
 
+    add_tool_search_output_tools(&mut data);
+
     // Extract metadata we need to surface in the synthesized streaming
     // `response.created` event later.
     let stream_requested = data.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -227,6 +229,98 @@ fn attach_namespace(item: &mut Value, state: &TranslatorState, name: &str) {
     }
 }
 
+fn add_tool_search_output_tools(data: &mut Value) {
+    let discovered_tools = tool_search_output_tools(data.get("input"));
+    if discovered_tools.is_empty() {
+        return;
+    }
+
+    let Some(obj) = data.as_object_mut() else {
+        return;
+    };
+    let tools = obj
+        .entry("tools".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !tools.is_array() {
+        *tools = Value::Array(Vec::new());
+    }
+    let Some(tools_array) = tools.as_array_mut() else {
+        return;
+    };
+
+    let mut known_names = BTreeSet::new();
+    for tool in tools_array.iter() {
+        collect_tool_names(tool, &mut known_names);
+    }
+    for tool in discovered_tools {
+        let names = tool_names(&tool);
+        let has_known_name = names.iter().any(|name| known_names.contains(name));
+        if has_known_name {
+            continue;
+        }
+        known_names.extend(names);
+        tools_array.push(tool);
+    }
+}
+
+fn tool_search_output_tools(input: Option<&Value>) -> Vec<Value> {
+    let Some(Value::Array(items)) = input else {
+        return Vec::new();
+    };
+
+    let mut valid_call_ids = BTreeSet::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("tool_search_call") {
+            if let Some(call_id) = response_item_call_id(item) {
+                valid_call_ids.insert(call_id.to_string());
+            }
+        }
+    }
+    if valid_call_ids.is_empty() {
+        return Vec::new();
+    }
+
+    items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("tool_search_output"))
+        .filter(|item| {
+            response_item_call_id(item).is_some_and(|call_id| valid_call_ids.contains(call_id))
+        })
+        .filter_map(|item| item.get("tools").and_then(Value::as_array))
+        .flat_map(|tools| tools.iter().cloned())
+        .collect()
+}
+
+fn response_item_call_id(item: &Value) -> Option<&str> {
+    item.get("call_id")
+        .or_else(|| item.get("tool_call_id"))
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn tool_names(tool: &Value) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    collect_tool_names(tool, &mut names);
+    names
+}
+
+fn collect_tool_names(tool: &Value, names: &mut BTreeSet<String>) {
+    if let Some(name) = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| tool.pointer("/function/name").and_then(Value::as_str))
+        .filter(|name| !name.trim().is_empty())
+    {
+        names.insert(name.to_string());
+    }
+    if let Some(nested) = tool.get("tools").and_then(Value::as_array) {
+        for item in nested {
+            collect_tool_names(item, names);
+        }
+    }
+}
+
 // ──── Normalizer (port of normalizer.py) ────
 
 fn normalize_request(data: &mut Value) {
@@ -308,11 +402,14 @@ fn process_input_item(item: &Value, messages: &mut Vec<Value>) {
         "message" | "agentMessage" => process_message_item(item, messages),
         "reasoning" => process_reasoning_item(item, messages),
         "function_call" | "commandExecution" | "local_shell_call" | "fileChange"
-        | "custom_tool_call" | "web_search_call" => process_tool_call(item, messages),
+        | "custom_tool_call" | "web_search_call" | "tool_search_call" => {
+            process_tool_call(item, messages)
+        }
         "function_call_output"
         | "commandExecutionOutput"
         | "fileChangeOutput"
-        | "custom_tool_call_output" => process_tool_output(item, messages),
+        | "custom_tool_call_output"
+        | "tool_search_output" => process_tool_output(item, messages),
         _ => {}
     }
 }
@@ -534,6 +631,7 @@ fn process_tool_call(item: &Value, messages: &mut Vec<Value>) {
             "local_shell_call" => "local_shell_command".into(),
             "fileChange" => "write_file".into(),
             "web_search_call" => "web_search".into(),
+            "tool_search_call" => "tool_search".into(),
             _ => String::new(),
         };
     }
@@ -639,6 +737,7 @@ fn process_tool_call(item: &Value, messages: &mut Vec<Value>) {
 }
 
 fn process_tool_output(item: &Value, messages: &mut Vec<Value>) {
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
     let call_id = item
         .get("call_id")
         .and_then(Value::as_str)
@@ -652,6 +751,11 @@ fn process_tool_output(item: &Value, messages: &mut Vec<Value>) {
         .cloned()
         .unwrap_or(Value::String("".into()));
     let mut content = String::new();
+    if item_type == "tool_search_output" {
+        if let Some(tools) = item.get("tools").and_then(Value::as_array) {
+            content = serde_json::to_string(&json!({ "tools": tools })).unwrap_or_default();
+        }
+    }
     match &output_raw {
         Value::String(s) => content.push_str(s),
         Value::Object(obj) => {
@@ -1145,7 +1249,7 @@ pub fn handle_chunk(state: &mut TranslatorState, chunk: &[u8]) -> Vec<Vec<u8>> {
             }
 
             let mut item_added_event: Option<(usize, String, String)> = None;
-            let mut arguments_delta_event: Option<(usize, String, String)> = None;
+            let mut arguments_delta_event: Option<(usize, String, String, String)> = None;
             {
                 let tc = state.tool_calls.get_mut(&idx).expect("just inserted");
                 if let Some(fn_delta) = tc_delta.get("function") {
@@ -1177,7 +1281,8 @@ pub fn handle_chunk(state: &mut TranslatorState, chunk: &[u8]) -> Vec<Vec<u8>> {
                     let delta = tc.arguments[tc.emitted_arguments_len..].to_string();
                     tc.emitted_arguments_len = tc.arguments.len();
                     if !delta.is_empty() {
-                        arguments_delta_event = Some((tc.output_index, tc.call_id.clone(), delta));
+                        arguments_delta_event =
+                            Some((tc.output_index, tc.call_id.clone(), tc.name.clone(), delta));
                     }
                 }
             }
@@ -1204,20 +1309,27 @@ pub fn handle_chunk(state: &mut TranslatorState, chunk: &[u8]) -> Vec<Vec<u8>> {
                 ));
             }
 
-            if let Some((output_idx, call_id, delta)) = arguments_delta_event {
-                // Emit incremental delta after the tool item has a concrete name.
-                // Some upstreams split id/name/arguments across chunks; sending an
-                // empty-name output item first can make Codex drop the tool turn.
-                out.push(encode_event(
-                    state,
-                    "response.function_call_arguments.delta",
-                    json!({
-                        "response_id": state.response_id,
-                        "item_id": call_id,
-                        "output_index": output_idx,
-                        "delta": delta,
-                    }),
-                ));
+            if let Some((output_idx, call_id, name, delta)) = arguments_delta_event {
+                let item_view = relay_tools::response_tool_started_item(
+                    &state.request_metadata,
+                    Value::String(call_id.clone()),
+                    &name,
+                );
+                if relay_tools::is_function_argument_stream_item(&item_view) {
+                    // Emit incremental delta after the tool item has a concrete name.
+                    // Some upstreams split id/name/arguments across chunks; sending an
+                    // empty-name output item first can make Codex drop the tool turn.
+                    out.push(encode_event(
+                        state,
+                        "response.function_call_arguments.delta",
+                        json!({
+                            "response_id": state.response_id,
+                            "item_id": call_id,
+                            "output_index": output_idx,
+                            "delta": delta,
+                        }),
+                    ));
+                }
             }
         }
     }
@@ -2807,6 +2919,143 @@ mod tests {
     }
 
     #[test]
+    fn tool_search_output_tools_are_exposed_upstream_next_turn() {
+        let codex = json!({
+            "model": "gpt-5",
+            "input": [
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_search",
+                    "arguments": {"query": "gmail connector tools"}
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_search",
+                    "tools": [{
+                        "type": "function",
+                        "name": "search_emails",
+                        "description": "Search Gmail messages.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}},
+                            "required": ["query"]
+                        }
+                    }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "summarize my inbox"}]
+                }
+            ]
+        });
+        let (body, _state) =
+            translate_request(&serde_json::to_vec(&codex).unwrap(), "deepseek-v4-flash").unwrap();
+        let v = parse(&body);
+
+        let tool_names: Vec<String> = v["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| {
+                tool.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        assert!(tool_names.contains(&"search_emails".to_string()));
+
+        let messages = v["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(
+            messages[0]["tool_calls"][0]["function"]["name"],
+            "tool_search"
+        );
+        assert_eq!(messages[1]["role"], "tool");
+        assert!(messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("search_emails"));
+    }
+
+    #[test]
+    fn tool_search_output_namespace_tool_restores_namespace_on_call() {
+        let codex = json!({
+            "model": "gpt-5",
+            "input": [
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_search",
+                    "arguments": {"query": "spawn_agent connector tools"}
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_search",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "multi_agent_v1",
+                        "tools": [{
+                            "name": "spawn_agent",
+                            "description": "Spawn a sub-agent",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {"message": {"type": "string"}},
+                                "required": ["message"]
+                            }
+                        }]
+                    }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "use Canva"}]
+                }
+            ]
+        });
+        let (body, state) =
+            translate_request(&serde_json::to_vec(&codex).unwrap(), "deepseek-v4-flash").unwrap();
+        let v = parse(&body);
+        let spawn_agent_tool = v["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| {
+                tool.pointer("/function/name").and_then(Value::as_str) == Some("spawn_agent")
+            })
+            .expect("spawn_agent should be exposed upstream");
+        assert_eq!(
+            spawn_agent_tool["function"]["parameters"]["properties"]["message"]["type"],
+            "string"
+        );
+
+        let chat = json!({
+            "id": "chatcmpl-spawn-agent",
+            "created": 1700000000,
+            "model": "deepseek-v4-flash",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_spawn",
+                        "type": "function",
+                        "function": {
+                            "name": "spawn_agent",
+                            "arguments": "{\"message\":\"Try Canva\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let body = translate_sync_response(&state, &serde_json::to_vec(&chat).unwrap()).unwrap();
+        let v = parse(&body);
+        let output = v["output"].as_array().unwrap();
+        assert_eq!(output[0]["type"], "function_call");
+        assert_eq!(output[0]["name"], "spawn_agent");
+        assert_eq!(output[0]["namespace"], "multi_agent_v1");
+    }
+
+    #[test]
     fn sync_function_tool_call_name_is_preserved() {
         let codex = json!({
             "model": "gpt-5",
@@ -2950,6 +3199,43 @@ mod tests {
     }
 
     #[test]
+    fn sync_tool_search_call_returns_tool_search_shape() {
+        let codex = json!({
+            "model": "gpt-5",
+            "input": "find gmail tools",
+            "tools": [{"type": "tool_search"}],
+        });
+        let (_body, state) =
+            translate_request(&serde_json::to_vec(&codex).unwrap(), "deepseek-v4-flash").unwrap();
+        let chat = json!({
+            "id": "chatcmpl-tool-search",
+            "created": 1700000000,
+            "model": "deepseek-v4-flash",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_tool_search",
+                        "type": "function",
+                        "function": {
+                            "name": "tool_search",
+                            "arguments": "{\"query\":\"gmail connector tools\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let body = translate_sync_response(&state, &serde_json::to_vec(&chat).unwrap()).unwrap();
+        let v = parse(&body);
+        let output = v["output"].as_array().unwrap();
+        assert_eq!(output[0]["type"], "tool_search_call");
+        assert_eq!(output[0]["execution"], "client");
+        assert_eq!(output[0]["arguments"]["query"], "gmail connector tools");
+        assert!(output[0].get("name").is_none());
+    }
+
+    #[test]
     fn stream_function_tool_call_name_is_preserved() {
         let codex = json!({
             "model": "gpt-5",
@@ -3019,6 +3305,51 @@ mod tests {
             &all,
             b"\"type\":\"function_call\",\"status\":\"completed\",\"name\":\"apply_patch\""
         ));
+    }
+
+    #[test]
+    fn stream_tool_search_call_returns_tool_search_shape() {
+        let codex = json!({
+            "model": "gpt-5",
+            "input": "find gmail tools",
+            "stream": true,
+            "tools": [{"type": "tool_search"}],
+        });
+        let (_body, mut state) =
+            translate_request(&serde_json::to_vec(&codex).unwrap(), "deepseek-v4-flash").unwrap();
+        let chunk = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_tool_search",
+                        "function": {
+                            "name": "tool_search",
+                            "arguments": "{\"query\":\"gmail connector tools\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let mut all: Vec<u8> = Vec::new();
+        for event in handle_chunk(&mut state, &serde_json::to_vec(&chunk).unwrap()) {
+            all.extend(event);
+        }
+        all.extend(emit_completed(&mut state));
+        assert!(contains_bytes(&all, b"\"type\":\"tool_search_call\""));
+        assert!(contains_bytes(&all, b"\"execution\":\"client\""));
+        assert!(contains_bytes(
+            &all,
+            b"\"arguments\":{\"query\":\"gmail connector tools\"}"
+        ));
+        assert_eq!(
+            count_event(&all, b"response.function_call_arguments.delta"),
+            0
+        );
+        assert_eq!(
+            count_event(&all, b"response.function_call_arguments.done"),
+            0
+        );
     }
 
     #[test]

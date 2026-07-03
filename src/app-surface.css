@@ -1580,6 +1580,37 @@ h3 { font-size: 15px; }
   background: linear-gradient(90deg, transparent, var(--a), transparent);
   animation: handoff-progress 1.15s ease-in-out infinite;
 }
+.plugin-repair-panel {
+  display: grid;
+  gap: 14px;
+}
+.plugin-repair-progress {
+  display: grid;
+  gap: 12px;
+}
+.plugin-repair-progress ol {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.plugin-repair-progress li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--t3);
+  font-size: 11px;
+}
+.plugin-repair-progress li.active {
+  color: var(--t1);
+}
+.plugin-repair-progress li svg {
+  color: var(--t3);
+}
+.plugin-repair-progress li.active svg {
+  color: var(--a);
+}
 .install-review-modal {
   grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 18px;

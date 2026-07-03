@@ -353,6 +353,10 @@ pub struct CodexPluginMarketplaceRepairResult {
     pub changed: bool,
     pub marketplace: String,
     pub backup_path: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub target_path: String,
     pub output: String,
 }
 

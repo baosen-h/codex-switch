@@ -843,14 +843,6 @@ function SkillManager({
     setDiscoverMessage(t("localSkillsScanned"));
   });
 
-  const repairCodexPlugins = () => void act(async () => {
-    const result = await appApi.repairCodexPluginMarketplace();
-    const messageKey = result.alreadyConfigured
-      ? "codexPluginsAlreadyConfigured"
-      : "codexPluginsRepaired";
-    setDiscoverMessage(formatText(t(messageKey), { marketplace: result.marketplace || "openai-plugins-local" }));
-  });
-
   return (
     <div className="capability-manager">
       <div className="capability-manager-body">
@@ -894,9 +886,6 @@ function SkillManager({
             <strong>{t("discover")}</strong>
             <button disabled={busy} onClick={discoverLocalSkills} type="button">
               <span><FolderSearch size={14} /> {t("scanLocalSkills")}</span>
-            </button>
-            <button disabled={busy} onClick={repairCodexPlugins} type="button">
-              <span><PackageOpen size={14} /> {t("repairCodexPlugins")}</span>
             </button>
             {discoverMessage ? <p>{discoverMessage}</p> : null}
             <button onClick={() => { setEditorMode("skill"); setReviewResult(null); setDraft(emptySkill()); }} type="button"><span><Plus size={14} /> {t("newSkill")}</span></button>
