@@ -29,7 +29,6 @@ import { WebSearchProviderIcon } from "./WebSearchProviderIcon";
 type CapabilityKey = "vision" | "search" | "mcp" | "skills" | "pluginRepair";
 const countAgents: AgentKind[] = ["codex", "claude", "gemini"];
 const pluginRepairStages = [
-  "pluginRepairCheckBundled",
   "pluginRepairCheckGithub",
   "pluginRepairDownload",
   "pluginRepairRegister",
