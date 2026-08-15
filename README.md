@@ -1,3 +1,5 @@
+
+
 <p align="center">
   <img src="src-tauri/icons/icon.png" alt="Codex Switch Icon" width="140" />
 </p>
@@ -499,6 +501,7 @@ npm run tauri -- build
 
 - Frontend architecture and contribution rules: [docs/frontend-architecture.md](docs/frontend-architecture.md)
 - Feature ownership rules: [src/features/README.md](src/features/README.md)
+- Visual regression tests: run `npm run ui:shot` when broad layout or visual regressions are likely.
 
 ## Notes
 
